@@ -178,7 +178,7 @@ static Shared* g_sh;
 static HANDLE g_map;
 
 static bool OpenShared(bool rw) {
-    const wchar_t* name = L"Local\WindhawkTrayEQ_v2";
+    const wchar_t* name = L"Local\\WindhawkTrayEQ_v2";
     if (!rw) g_map = OpenFileMappingW(FILE_MAP_READ, FALSE, name);
     if (!g_map) {
         // Everyone: read only. Full access only for the current user (works for elevated and normal tokens alike).
