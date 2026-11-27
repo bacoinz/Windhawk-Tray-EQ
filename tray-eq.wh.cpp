@@ -1081,11 +1081,30 @@ static void Paint() {
         }
         static const float gf[3] = {100, 1000, 10000}; static const wchar_t* gl[3] = {L"100", L"1k", L"10k"};
         for (int i = 0; i < 3; i++) { Fg(.5f); Text(gl[i], PlotX(gf[i]) + 2, g_py + g_ph - 16, 30, 14, g_tfS); }
-        { float bw = g_pw / (kSpec - 1.f) + 0.5f; if (g_dark) Col(1, 1, 1, .14f); else Col(0, 0, 0, .14f);
+        { // smooth area: 5-tap blur across bins, then Catmull-Rom curve as bezier segments
+          float sm[kSpec], pt[kSpec][2];
           for (int j = 0; j < kSpec; j++) {
-              float v = Cf((g_spec[j] + 80) / 80, 0, 1), x = g_px + g_pw * j / (kSpec - 1.f);
-              if (v > 0) g_rt->FillRectangle(D2D1::RectF(x - bw / 2, g_py + g_ph * (1 - v), x + bw / 2, g_py + g_ph), g_br);
-          } }
+              float a = 0, wsum = 0;
+              for (int d = -2; d <= 2; d++) { int k = j + d; if (k < 0 || k >= kSpec) continue; float wt = 3.f - (d < 0 ? -d : d); a += g_spec[k] * wt; wsum += wt; }
+              sm[j] = a / wsum;
+              pt[j][0] = g_px + g_pw * j / (kSpec - 1.f); pt[j][1] = g_py + g_ph * (1 - Cf((sm[j] + 80) / 80, 0, 1));
+          }
+          ID2D1PathGeometry* geo = nullptr; ID2D1GeometrySink* sink = nullptr;
+          if (SUCCEEDED(g_d2d->CreatePathGeometry(&geo)) && SUCCEEDED(geo->Open(&sink))) {
+              sink->BeginFigure(D2D1::Point2F(pt[0][0], g_py + g_ph), D2D1_FIGURE_BEGIN_FILLED);
+              sink->AddLine(D2D1::Point2F(pt[0][0], pt[0][1]));
+              for (int j = 0; j < kSpec - 1; j++) {
+                  const float *p0 = pt[j ? j - 1 : 0], *p1 = pt[j], *p2 = pt[j + 1], *p3 = pt[j + 2 < kSpec ? j + 2 : kSpec - 1];
+                  sink->AddBezier(D2D1::BezierSegment(D2D1::Point2F(p1[0] + (p2[0] - p0[0]) / 6, p1[1] + (p2[1] - p0[1]) / 6),
+                                                      D2D1::Point2F(p2[0] - (p3[0] - p1[0]) / 6, p2[1] - (p3[1] - p1[1]) / 6), D2D1::Point2F(p2[0], p2[1])));
+              }
+              sink->AddLine(D2D1::Point2F(pt[kSpec - 1][0], g_py + g_ph));
+              sink->EndFigure(D2D1_FIGURE_END_CLOSED); sink->Close();
+              if (g_dark) Col(1, 1, 1, .14f); else Col(0, 0, 0, .14f);
+              g_rt->FillGeometry(geo, g_br);
+          }
+          if (sink) sink->Release();
+          if (geo) geo->Release(); }
         g_rt->PopAxisAlignedClip();
         { Band ch[64]; float pre; int n = BuildChain(g_cfg, ch, &pre), m = 0; Bq q[64];
           for (int i = 0; i < n; i++) if (Coef(ch[i], 48000, q[m])) m++;
