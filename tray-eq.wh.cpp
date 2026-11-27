@@ -22,8 +22,11 @@
 // @description:ja-JP システム全体のイコライザー。トレイアイコン、モニター補正ファイル、Windows 11 のアクリル風フライアウトに対応
 // @description:ko-KR 트레이 아이콘, 모니터 보정 파일, Windows 11 아크릴 플라이아웃을 갖춘 시스템 전체 이퀄라이저
 // @description:zh-CN 系统级均衡器，带托盘图标、显示器校正文件和 Windows 11 亚克力弹出窗口
-// @version         0.1.0
-// @author          you
+// @version         1.0.0
+// @author          bacoinz
+// @github          https://github.com/bacoinz
+// @homepage        https://github.com/bacoinz/Windhawk-Tray-EQ
+// @license         MIT
 // @include         *
 // @exclude         audiodg.exe
 // @exclude         windhawk.exe
@@ -45,7 +48,8 @@ Equalizer applied inside every process that plays audio through WASAPI shared mo
   `Filter 1: ON PK Fc 100 Hz Gain -3 dB Q 1.41`), toggled independently from the manual EQ.
 
 Notes: apps must (re)open their audio stream after the mod loads. Exclusive-mode streams are never touched.
-To limit injection, narrow the process list in the mod's *Advanced* tab.
+`@include *` is needed because any app can play audio; to limit injection, narrow the process list in the mod's *Advanced* tab.
+The shared settings block is read-only for other users; only the current user's processes can change the EQ.
 */
 // ==/WindhawkModReadme==
 
@@ -174,11 +178,25 @@ static Shared* g_sh;
 static HANDLE g_map;
 
 static bool OpenShared(bool rw) {
-    PSECURITY_DESCRIPTOR psd = nullptr;
-    ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:(A;;GA;;;WD)S:(ML;;NW;;;LW)", SDDL_REVISION_1, &psd, nullptr);
-    SECURITY_ATTRIBUTES sa = {sizeof sa, psd, FALSE};
-    g_map = CreateFileMappingW(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, sizeof(Shared), L"Local\\WindhawkTrayEQ_v2");
-    if (psd) LocalFree(psd);
+    const wchar_t* name = L"Local\WindhawkTrayEQ_v2";
+    if (!rw) g_map = OpenFileMappingW(FILE_MAP_READ, FALSE, name);
+    if (!g_map) {
+        // Everyone: read only. Full access only for the current user (works for elevated and normal tokens alike).
+        std::wstring sddl = L"D:(A;;GR;;;WD)";
+        HANDLE tok = nullptr; BYTE ub[256]; DWORD len = 0; LPWSTR sid = nullptr;
+        if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) {
+            if (GetTokenInformation(tok, TokenUser, ub, sizeof ub, &len) && ConvertSidToStringSidW(((TOKEN_USER*)ub)->User.Sid, &sid)) {
+                sddl += std::wstring(L"(A;;GA;;;") + sid + L")"; LocalFree(sid);
+            }
+            CloseHandle(tok);
+        }
+        sddl += L"S:(ML;;NW;;;LW)";
+        PSECURITY_DESCRIPTOR psd = nullptr;
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &psd, nullptr);
+        SECURITY_ATTRIBUTES sa = {sizeof sa, psd, FALSE};
+        g_map = CreateFileMappingW(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, sizeof(Shared), name);
+        if (psd) LocalFree(psd);
+    }
     if (!g_map) return false;
     g_sh = (Shared*)MapViewOfFile(g_map, rw ? FILE_MAP_ALL_ACCESS : FILE_MAP_READ, 0, 0, sizeof(Shared));
     return g_sh != nullptr;
