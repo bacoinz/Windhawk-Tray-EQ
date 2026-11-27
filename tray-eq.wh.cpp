@@ -703,6 +703,100 @@ static void AnimApply() {
     InvalidateRect(g_hFly, nullptr, FALSE);  // region changes do not invalidate; without this nothing is ever painted
 }
 
+// ---------------------------------------------------------------- live spectrum (only while the flyout is open)
+// Loopback capture of the default output (post-EQ, post-mixer), FFT in the tray process.
+static const int kFft = 4096, kSpec = 200;
+static float g_ring[8192], g_spec[kSpec];
+static volatile LONG g_spWr, g_spStop;
+static unsigned g_spLast;
+static int g_spFs = 48000;
+static HANDLE g_spThread;
+
+static DWORD WINAPI SpecThread(LPVOID) {
+    HRESULT hc = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    IMMDeviceEnumerator* en = nullptr; IMMDevice* dev = nullptr; IAudioClient* ac = nullptr;
+    IAudioCaptureClient* cc = nullptr; WAVEFORMATEX* wf = nullptr;
+    if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en))) &&
+        SUCCEEDED(en->GetDefaultAudioEndpoint(eRender, eConsole, &dev)) &&
+        SUCCEEDED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, (void**)&ac)) &&
+        SUCCEEDED(ac->GetMixFormat(&wf)) && ParseFmt(wf).kind == 1 &&  // shortcut: float mix format only (the Windows default)
+        SUCCEEDED(ac->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 2000000, 0, wf, nullptr)) &&
+        SUCCEEDED(ac->GetService(__uuidof(IAudioCaptureClient), (void**)&cc)) && SUCCEEDED(ac->Start())) {
+        g_spFs = (int)wf->nSamplesPerSec; int ch = wf->nChannels; unsigned pos = (unsigned)g_spWr;
+        while (!g_spStop) {
+            Sleep(10); UINT32 np;
+            while (SUCCEEDED(cc->GetNextPacketSize(&np)) && np) {
+                BYTE* d; UINT32 nf; DWORD fl;
+                if (FAILED(cc->GetBuffer(&d, &nf, &fl, nullptr, nullptr))) break;
+                for (UINT32 i = 0; i < nf; i++) {
+                    float m = 0;
+                    if (!(fl & AUDCLNT_BUFFERFLAGS_SILENT)) { for (int c = 0; c < ch; c++) m += ((float*)d)[i * ch + c]; m /= ch; }
+                    g_ring[pos++ & 8191] = m;
+                }
+                cc->ReleaseBuffer(nf); InterlockedExchange(&g_spWr, (LONG)pos);
+            }
+        }
+        ac->Stop();
+    }
+    if (wf) CoTaskMemFree(wf);
+    if (cc) cc->Release();
+    if (ac) ac->Release();
+    if (dev) dev->Release();
+    if (en) en->Release();
+    if (SUCCEEDED(hc)) CoUninitialize();
+    return 0;
+}
+
+static void SpecStart() {
+    if (g_spThread) return;
+    g_spStop = 0; g_spThread = CreateThread(nullptr, 0, SpecThread, nullptr, 0, nullptr);
+    for (int i = 0; i < kSpec; i++) g_spec[i] = -120;
+}
+static void SpecStop() {
+    if (!g_spThread) return;
+    g_spStop = 1; WaitForSingleObject(g_spThread, 500); CloseHandle(g_spThread); g_spThread = nullptr;
+}
+
+static void Fft(float* re, float* im, int n) {
+    for (int i = 1, j = 0; i < n; i++) {
+        int b = n >> 1; for (; j & b; b >>= 1) j ^= b; j ^= b;
+        if (i < j) { std::swap(re[i], re[j]); std::swap(im[i], im[j]); }
+    }
+    for (int len = 2; len <= n; len <<= 1) {
+        double a = -2 * kPi / len, wr = cos(a), wi = sin(a);
+        for (int i = 0; i < n; i += len) {
+            double cr = 1, ci = 0;
+            for (int k = 0; k < len / 2; k++) {
+                int u = i + k, v = u + len / 2;
+                float tr = (float)(re[v] * cr - im[v] * ci), ti = (float)(re[v] * ci + im[v] * cr);
+                re[v] = re[u] - tr; im[v] = im[u] - ti; re[u] += tr; im[u] += ti;
+                double nr = cr * wr - ci * wi; ci = cr * wi + ci * wr; cr = nr;
+            }
+        }
+    }
+}
+
+static void SpecUpdate() {
+    static float re[kFft], im[kFft], win[kFft]; static bool init;
+    if (!init) { for (int i = 0; i < kFft; i++) win[i] = 0.5f - 0.5f * (float)cos(2 * kPi * i / kFft); init = true; }
+    unsigned w = (unsigned)g_spWr; bool fresh = w != g_spLast; g_spLast = w;
+    if (fresh) {
+        for (int i = 0; i < kFft; i++) { re[i] = g_ring[(w - kFft + i) & 8191] * win[i]; im[i] = 0; }
+        Fft(re, im, kFft);
+    }
+    for (int j = 0; j < kSpec; j++) {
+        float db = -120;
+        if (fresh) {
+            double f = 20 * pow(1000.0, j / (kSpec - 1.0));
+            int b0 = (int)(f / 1.018 * kFft / g_spFs), b1 = (int)ceil(f * 1.018 * kFft / g_spFs);
+            if (b1 <= b0) b1 = b0 + 1; if (b1 > kFft / 2) b1 = kFft / 2;
+            float mx = 0; for (int b = b0; b <= b1; b++) { float m = re[b] * re[b] + im[b] * im[b]; if (m > mx) mx = m; }
+            db = 20 * log10f(sqrtf(mx) / (kFft / 4) + 1e-9f);
+        }
+        g_spec[j] = db > g_spec[j] - 1.4f ? db : g_spec[j] - 1.4f;  // fast attack, slow fall
+    }
+}
+
 static void HideFlyout() {
     if (!IsWindowVisible(g_hFly) || g_out) return;
     g_out = true; g_naming = false; g_lastDeact = g_animT = GetTickCount();
@@ -715,7 +809,7 @@ static void ShowFlyout() {
     POINT c; GetCursorPos(&c);
     if (SUCCEEDED(Shell_NotifyIconGetRect(&id, &ir))) c = {(ir.left + ir.right) / 2, (ir.top + ir.bottom) / 2};
     MONITORINFO mi = {sizeof mi}; GetMonitorInfoW(MonitorFromPoint(c, MONITOR_DEFAULTTONEAREST), &mi);
-    if (!vis) { SetWindowPos(g_hFly, HWND_TOPMOST, c.x, c.y, 1, 1, SWP_NOACTIVATE); g_s = GetDpiForWindow(g_hFly) / 96.f; }
+    if (!vis) { SetWindowPos(g_hFly, HWND_TOPMOST, c.x, c.y, 1, 1, SWP_NOACTIVATE); g_s = GetDpiForWindow(g_hFly) / 96.f; SpecStart(); SetTimer(g_hFly, 4, 33, nullptr); }
     g_rw = (int)(W * g_s); g_rh = (int)(H * g_s); g_mg = (int)(12 * g_s);
     int work = mi.rcWork.bottom - mi.rcWork.top - 2 * g_mg; if (g_rh > work) g_rh = work;
     g_fromBottom = c.y >= (mi.rcWork.top + mi.rcWork.bottom) / 2;
@@ -987,6 +1081,11 @@ static void Paint() {
         }
         static const float gf[3] = {100, 1000, 10000}; static const wchar_t* gl[3] = {L"100", L"1k", L"10k"};
         for (int i = 0; i < 3; i++) { Fg(.5f); Text(gl[i], PlotX(gf[i]) + 2, g_py + g_ph - 16, 30, 14, g_tfS); }
+        { float bw = g_pw / (kSpec - 1.f) + 0.5f; if (g_dark) Col(1, 1, 1, .14f); else Col(0, 0, 0, .14f);
+          for (int j = 0; j < kSpec; j++) {
+              float v = Cf((g_spec[j] + 80) / 80, 0, 1), x = g_px + g_pw * j / (kSpec - 1.f);
+              if (v > 0) g_rt->FillRectangle(D2D1::RectF(x - bw / 2, g_py + g_ph * (1 - v), x + bw / 2, g_py + g_ph), g_br);
+          } }
         g_rt->PopAxisAlignedClip();
         { Band ch[64]; float pre; int n = BuildChain(g_cfg, ch, &pre), m = 0; Bq q[64];
           for (int i = 0; i < n; i++) if (Coef(ch[i], 48000, q[m])) m++;
@@ -1147,11 +1246,12 @@ static LRESULT CALLBACK FlyProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             InvalidateRect(h, nullptr, FALSE);
             return 0;
         }
+        if (w == 4) { SpecUpdate(); InvalidateRect(h, nullptr, FALSE); return 0; }
         if (w == 2) {
             DWORD n = GetTickCount(); float dt = (n - g_animT) / 1000.f; g_animT = n;
             g_p += (g_out ? -dt : dt) / 0.2f;
             if (g_p >= 1) { g_p = 1; KillTimer(h, 2); }
-            if (g_p <= 0) { g_p = 0; KillTimer(h, 2); ShowWindow(h, SW_HIDE); SetWindowRgn(h, nullptr, FALSE); return 0; }
+            if (g_p <= 0) { g_p = 0; KillTimer(h, 2); KillTimer(h, 4); SpecStop(); ShowWindow(h, SW_HIDE); SetWindowRgn(h, nullptr, FALSE); return 0; }
             AnimApply();
         }
         return 0;
@@ -1271,7 +1371,7 @@ static DWORD WINAPI TrayThread(LPVOID) {
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
 
     Wh_SetBinaryValue(L"cfg", &g_cfg, sizeof g_cfg);
-    ReleaseRT();
+    SpecStop(); ReleaseRT();
     if (g_icon) DestroyIcon(g_icon);
     g_hTray = g_hFly = nullptr;
     UnregisterClassW(L"WhTrayEqHost", hi); UnregisterClassW(L"WhTrayEqFlyout", hi);
