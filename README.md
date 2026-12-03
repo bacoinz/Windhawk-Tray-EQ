@@ -22,7 +22,7 @@ Room and monitor correction usually means heavy software or a paid app. Tray EQ 
 - **Monitor correction file** (Equalizer APO / AutoEQ / REW text), toggled independently from the manual EQ, with an *invert curve* switch.
 - **Presets** you can save and delete.
 - **Windows 11 flyout** with acrylic or Mica backdrop, following the system light/dark theme.
-- **Interface in 10 languages**, following the Windows display language: English, Português (PT/BR), Español, Français, Deutsch, Italiano, Русский, 日本語, 한국어, 中文.
+- **Interface in 10 languages**, following the Windows display language or chosen in the mod settings: English, Português (PT/BR), Español, Français, Deutsch, Italiano, Русский, 日本語, 한국어, 中文.
 
 ## Install
 
